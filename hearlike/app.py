@@ -61,6 +61,11 @@ st.markdown(
         border: 1px solid rgba(255, 255, 255, 0.09) !important;
         background: linear-gradient(180deg, rgba(255,255,255,0.045), rgba(255,255,255,0.02));
         box-shadow: 0 10px 34px rgba(0, 0, 0, 0.38);
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:hover {
+        border-color: rgba(167, 139, 250, 0.35) !important;
+        box-shadow: 0 10px 34px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(139, 92, 246, 0.12);
     }
     [data-testid="stImage"] img { border-radius: 14px; }
 
@@ -116,6 +121,12 @@ st.markdown(
         display: inline-block; font-size: 0.78rem; font-weight: 500; color: #ddd6fe;
         background: rgba(139, 92, 246, 0.14); border: 1px solid rgba(167, 139, 250, 0.35);
         border-radius: 999px; padding: 0.18rem 0.6rem; margin: 0 0.35rem 0.35rem 0;
+    }
+    .hl-chip-best {
+        display: inline-block; font-size: 0.78rem; font-weight: 700; color: #ffffff;
+        background: linear-gradient(92deg, #8b5cf6, #06b6d4);
+        border-radius: 999px; padding: 0.18rem 0.6rem; margin: 0 0.35rem 0.35rem 0;
+        box-shadow: 0 4px 14px rgba(139, 92, 246, 0.35);
     }
     .hl-art-fallback {
         display: flex; align-items: center; justify-content: center;
@@ -211,6 +222,30 @@ def dedupe_ranked(ranked: list, seed) -> list:
     return unique
 
 
+SORT_MODES = ("Best match", "Closest tempo", "Highest energy", "Title A–Z")
+
+
+def _sort_key(seed_feat: dict, mode: str):
+    """Key function for presentation-only re-sorting of ranked results.
+    The recommendation ranking itself is untouched — this only reorders
+    what is already on screen."""
+    if mode == "Closest tempo":
+        seed_tempo = _finite(seed_feat.get("tempo"))
+
+        def tempo_gap(item):
+            tempo = _finite(item[1].get("tempo"))
+            if seed_tempo is None or tempo is None:
+                return float("inf")
+            return abs(tempo - seed_tempo)
+
+        return tempo_gap
+    if mode == "Highest energy":
+        return lambda item: -_finite(item[1].get("energy"), 0.0)
+    if mode == "Title A–Z":
+        return lambda item: (item[0].title or "").lower()
+    return lambda item: -_finite(item[2], 0.0)
+
+
 def show_artwork(track) -> None:
     """Artwork with graceful fallbacks: hi-res, then original, then a tile."""
     for url in (hi_res(track.artwork), track.artwork):
@@ -227,26 +262,51 @@ def show_artwork(track) -> None:
 # ---------------------------------------------------------------------------
 # Sidebar controls
 # ---------------------------------------------------------------------------
+PRESETS = {
+    "Drake — Marvins Room": ("Marvins Room", "Drake"),
+    "The Weeknd — The Morning": ("The Morning", "The Weeknd"),
+    "PARTYNEXTDOOR — Persian Rugs": ("Persian Rugs", "PARTYNEXTDOOR"),
+    "The-Dream — Rockin' That Shit": ("Rockin' That Shit", "The-Dream"),
+    "The Local Train — Choo Lo": ("Choo Lo", "The Local Train"),
+}
+
+
+def _apply_preset():
+    """Fill the Song/Artist inputs from the chosen example seed."""
+    choice = st.session_state.get("hl_preset")
+    if choice in PRESETS:
+        song, artist_name = PRESETS[choice]
+        st.session_state["hl_title"] = song
+        st.session_state["hl_artist"] = artist_name
+
+
 with st.sidebar:
     st.markdown("### 🎧 hearlike")
     st.caption("Songs that *sound* alike — matched on the audio itself.")
-    title = st.text_input("Song", value="Marvins Room")
-    artist = st.text_input("Artist (optional)", value="Drake")
+    st.selectbox(
+        "Try an example",
+        ["— Pick an example —", *PRESETS],
+        key="hl_preset",
+        on_change=_apply_preset,
+    )
+    title = st.text_input("Song", value="Marvins Room", key="hl_title")
+    artist = st.text_input("Artist (optional)", value="Drake", key="hl_artist")
     extra = st.text_input(
         "Extra searches to widen the pool (comma separated)",
         value="PARTYNEXTDOOR, The Weeknd, Bryson Tiller",
+        key="hl_extra",
     )
-    limit = st.slider("Matches to show", 3, 20, 10)
+    limit = st.slider("Matches to show", 3, 20, 10, key="hl_limit")
     go = st.button("Find similar", type="primary", use_container_width=True)
     st.divider()
-    st.markdown(
-        "**How it works**  \n"
-        "hearlike listens to each song's 30-second preview and measures its "
-        "tempo, key, energy, brightness, and timbre (MFCC texture) — then ranks "
-        "the pool by how close those measurements land. No genre tags, no "
-        "collaborative filtering. First runs are slower while previews are "
-        "analyzed; results are cached afterwards."
-    )
+    with st.expander("How it works"):
+        st.markdown(
+            "hearlike listens to each song's 30-second preview and measures its "
+            "tempo, key, energy, brightness, and timbre (MFCC texture) — then ranks "
+            "the pool by how close those measurements land. No genre tags, no "
+            "collaborative filtering. First runs are slower while previews are "
+            "analyzed; results are cached afterwards."
+        )
 
 # ---------------------------------------------------------------------------
 # Hero
@@ -348,10 +408,28 @@ if result:
     # --- Results -----------------------------------------------------------
     ranked = dedupe_ranked(ranked, seed)
     st.markdown("### Closest matches")
-    st.caption(
-        f"{len(ranked)} songs ranked by audio similarity to {seed.label()} — "
-        "open “Why this match” on any card to see the component breakdown."
-    )
+    ctrl_col, min_col = st.columns([1.6, 1])
+    with ctrl_col:
+        sort_mode = st.selectbox("Sort results", SORT_MODES, key="hl_sort")
+    with min_col:
+        min_match = st.slider(
+            "Minimum match", 0, 95, 0, key="hl_min_match", format="%d%%"
+        )
+    if min_match:
+        ranked = [r for r in ranked if _finite(r[2], 0.0) >= min_match]
+    ranked = sorted(ranked, key=_sort_key(seed_feat, sort_mode))
+    if ranked:
+        scores = [_finite(r[2], 0.0) for r in ranked]
+        st.caption(
+            f"{len(ranked)} songs ranked by audio similarity to {seed.label()} · "
+            f"best {max(scores):.0f}% · average {sum(scores) / len(scores):.0f}% — "
+            "open “Why this match” on any card to see the component breakdown."
+        )
+    else:
+        st.caption(
+            f"Ranked by audio similarity to {seed.label()} — "
+            "open “Why this match” on any card to see the component breakdown."
+        )
     if st.session_state.get("hl_search_key") not in (
         None,
         (title.strip(), artist.strip(), extra, limit),
@@ -359,7 +437,13 @@ if result:
         st.caption("ℹ️ Search settings changed — press **Find similar** to refresh these results.")
 
     if not ranked:
-        st.info("No candidates were found for that search — try widening the extra searches.")
+        if min_match:
+            st.info(
+                f"No matches at {min_match}% or above — lower the minimum match "
+                "or widen the extra searches."
+            )
+        else:
+            st.info("No candidates were found for that search — try widening the extra searches.")
 
     for rank, (track, feat, score, comps) in enumerate(ranked, start=1):
         score = _finite(score, 0.0)
@@ -391,7 +475,10 @@ if result:
                     f'<div class="hl-meta">{" · ".join(meta_bits)}</div>',
                     unsafe_allow_html=True,
                 )
-                chips = "".join(
+                chips = ""
+                if rank == 1 and sort_mode == "Best match":
+                    chips += '<span class="hl-chip-best">★ Best match</span>'
+                chips += "".join(
                     f'<span class="hl-chip">{html.escape(r)}</span>' for r in reasons
                 )
                 st.markdown(
@@ -435,7 +522,8 @@ elif not error:
                 <div class="hl-empty-sub">
                     Pick a track in the sidebar and hearlike will map the songs
                     that live closest to it in tempo, key, energy, brightness
-                    and timbre.
+                    and timbre. Or pick one of the examples in the sidebar
+                    to jump straight in.
                 </div>
             </div>
             """,
@@ -443,6 +531,6 @@ elif not error:
         )
 
 st.markdown(
-    '<div class="hl-footer">hearlike · features measured from 30-second iTunes previews</div>',
+    '<div class="hl-footer">hearlike · features measured from 30-second iTunes previews · audio analysis by librosa</div>',
     unsafe_allow_html=True,
 )
