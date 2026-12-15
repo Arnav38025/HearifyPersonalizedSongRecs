@@ -60,6 +60,28 @@ Candidate pool: the seed artist's other songs, the seed's genre, and any
 `--query` searches you add. Feature vectors are cached in
 `~/.cache/hearlike`, so repeat runs are fast.
 
+### Tune, diversify, sequence, export
+
+The analyzed pool can be re-ranked without downloading anything again:
+
+- **Presets or custom weights** — Balanced, DJ transition, Texture first, or
+  Mood & energy in the UI; `--preset` / `--weights tempo=2,key=1,timbre=1`
+  in the CLI.
+- **Diversity (MMR)** — `--diversity 0.35` penalizes songs that are near
+  duplicates of matches already selected, using the same measured audio
+  distance. `--max-per-artist 2` caps an artist and backfills the slots.
+- **Sound profile** — tempo/brightness map, seed percentiles, key counts, and
+  average component closeness for the pool actually analyzed.
+- **Playlist sequence** — greedy nearest-neighbour ordering from the seed for
+  smoother transitions, with Camelot codes and harmonic relationships.
+- **Exports** — CSV/JSON with measurements and score breakdowns, Markdown for
+  sharing, or an M3U of the public 30-second previews (`--export csv`).
+- **Shareable UI searches** — `?song=Marvins+Room&artist=Drake&run=1`.
+
+Every "Why this match" breakdown shows closeness, the active weight, and that
+component's share of the total distance, so a low score has an identifiable
+cause rather than a mystery number.
+
 ## How similarity works
 
 | Component | Weight | What it measures |
@@ -72,7 +94,8 @@ Candidate pool: the seed artist's other songs, the seed's genre, and any
 
 Key is estimated by correlating the song's chromagram against
 Krumhansl-Schmuckler major/minor profiles. Score is `100 / (1 + 2·distance)`,
-so an identical song scores 100.
+so an identical song scores 100. The table is the Balanced preset; custom
+weights are validated and normalized before ranking.
 
 ## Limitations, stated plainly
 

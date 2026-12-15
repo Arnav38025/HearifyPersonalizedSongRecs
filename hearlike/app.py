@@ -5,8 +5,8 @@ import math
 
 import streamlit as st
 
-from hearlike import similarity
-from hearlike.cli import find_similar
+from hearlike import export, profile, similarity
+from hearlike.cli import find_pool
 
 st.set_page_config(page_title="hearlike", page_icon="🎧", layout="wide")
 
@@ -148,6 +148,16 @@ st.markdown(
     .hl-empty-sub { font-size: 0.92rem; color: #9aa0b4; margin-top: 0.35rem; }
 
     .hl-footer { text-align: center; font-size: 0.78rem; color: #6f7488; padding: 1.4rem 0 0.4rem 0; }
+    .hl-section { font-size: 1.05rem; font-weight: 750; color: #f4f5fa; margin: 0.2rem 0 0.25rem 0; }
+    .hl-muted { color: #9aa0b4; font-size: 0.86rem; line-height: 1.55; }
+    .hl-bar-row { display: grid; grid-template-columns: 118px 1fr 48px; gap: 0.7rem; align-items: center; margin: 0.48rem 0; font-size: 0.84rem; color: #c9cdd8; }
+    .hl-bar-track { height: 8px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; }
+    .hl-bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg,#8b5cf6,#22d3ee); }
+    .hl-seq { display: grid; grid-template-columns: 42px 1fr auto; gap: 0.8rem; align-items: center; padding: 0.72rem 0.2rem; border-bottom: 1px solid rgba(255,255,255,0.07); }
+    .hl-seq:last-child { border-bottom: none; }
+    .hl-seq-num { width: 32px; height: 32px; border-radius: 50%; display:flex; align-items:center; justify-content:center; background: rgba(139,92,246,0.16); border:1px solid rgba(167,139,250,0.35); color:#ddd6fe; font-weight:750; font-size:0.82rem; }
+    [data-testid="stTabs"] button { font-weight: 650; }
+    .block-container { max-width: 1180px; padding-top: 1.2rem; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -259,6 +269,72 @@ def show_artwork(track) -> None:
     st.markdown('<div class="hl-art-fallback">🎵</div>', unsafe_allow_html=True)
 
 
+
+def _scatter_svg(seed_feat: dict, ranked: list) -> str:
+    """Tempo/brightness map as dependency-free SVG; seed is the bright ring."""
+    points = [(seed_feat, 100.0, True)] + [
+        (f, _finite(sc, 0.0), False) for _, f, sc, _ in ranked
+    ]
+    points = [
+        p for p in points
+        if _finite(p[0].get("tempo")) and _finite(p[0].get("brightness"))
+    ]
+    if len(points) < 2:
+        return ""
+    xs = [math.log2(float(p[0]["tempo"])) for p in points]
+    ys = [float(p[0]["brightness"]) for p in points]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    xpad, ypad = max((x1 - x0) * 0.12, .08), max((y1 - y0) * 0.14, 100)
+    x0, x1, y0, y1 = x0 - xpad, x1 + xpad, max(0, y0 - ypad), y1 + ypad
+
+    def x_pos(v):
+        return 58 + (math.log2(v) - x0) / (x1 - x0) * 790
+
+    def y_pos(v):
+        return 292 - (v - y0) / (y1 - y0) * 238
+
+    grid = "".join(
+        f'<line x1="58" x2="848" y1="{y}" y2="{y}" stroke="rgba(255,255,255,.07)"/>'
+        for y in (54, 114, 173, 233, 292)
+    )
+    dots = []
+    for feat, score, _ in points[1:]:
+        dots.append(
+            f'<circle cx="{x_pos(float(feat["tempo"])):.1f}" '
+            f'cy="{y_pos(float(feat["brightness"])):.1f}" r="{4 + score / 22:.1f}" '
+            f'fill="rgba(34,211,238,{0.28 + score / 180:.2f})" '
+            'stroke="rgba(165,243,252,.55)"/>'
+        )
+    seed = points[0][0]
+    sx, sy = x_pos(float(seed["tempo"])), y_pos(float(seed["brightness"]))
+    dots.append(
+        f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="10" fill="#8b5cf6" '
+        f'stroke="white" stroke-width="2.5"/><text x="{sx + 15:.1f}" y="{sy + 4:.1f}" '
+        'fill="#f4f5fa" font-size="13" font-weight="700">seed</text>'
+    )
+    return (
+        '<svg viewBox="0 0 900 340" width="100%" role="img" '
+        'aria-label="Tempo and brightness scatter plot">'
+        + grid + "".join(dots)
+        + f'<text x="58" y="322" fill="#9aa0b4" font-size="12">{2 ** x0:.0f} BPM</text>'
+        + f'<text x="790" y="322" fill="#9aa0b4" font-size="12">{2 ** x1:.0f} BPM</text>'
+        + f'<text x="58" y="28" fill="#9aa0b4" font-size="12">brightness {y1:,.0f} Hz</text>'
+        + '<text x="400" y="322" fill="#6f7488" font-size="11">tempo (log scale) →</text></svg>'
+    )
+
+
+def _bars(values: dict) -> str:
+    labels = {"tempo": "Tempo", "key": "Key", "timbre": "Timbre",
+              "energy": "Energy", "brightness": "Brightness"}
+    return "".join(
+        f'<div class="hl-bar-row"><span>{labels.get(k, k)}</span>'
+        f'<div class="hl-bar-track"><div class="hl-bar-fill" '
+        f'style="width:{_clamp01(v):.1%}"></div></div>'
+        f'<strong>{_clamp01(v):.0%}</strong></div>'
+        for k, v in values.items()
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sidebar controls
 # ---------------------------------------------------------------------------
@@ -280,6 +356,15 @@ def _apply_preset():
         st.session_state["hl_artist"] = artist_name
 
 
+# Shareable searches: ?song=Marvins+Room&artist=Drake&run=1
+_params = st.query_params
+for _key, _param, _default in (
+    ("hl_title", "song", "Marvins Room"),
+    ("hl_artist", "artist", "Drake"),
+    ("hl_extra", "queries", "PARTYNEXTDOOR, The Weeknd, Bryson Tiller"),
+):
+    st.session_state.setdefault(_key, _params.get(_param, _default))
+
 with st.sidebar:
     st.markdown("### 🎧 hearlike")
     st.caption("Songs that *sound* alike — matched on the audio itself.")
@@ -289,15 +374,36 @@ with st.sidebar:
         key="hl_preset",
         on_change=_apply_preset,
     )
-    title = st.text_input("Song", value="Marvins Room", key="hl_title")
-    artist = st.text_input("Artist (optional)", value="Drake", key="hl_artist")
+    title = st.text_input("Song", key="hl_title")
+    artist = st.text_input("Artist (optional)", key="hl_artist")
     extra = st.text_input(
         "Extra searches to widen the pool (comma separated)",
-        value="PARTYNEXTDOOR, The Weeknd, Bryson Tiller",
         key="hl_extra",
     )
     limit = st.slider("Matches to show", 3, 20, 10, key="hl_limit")
     go = st.button("Find similar", type="primary", use_container_width=True)
+    st.divider()
+    st.markdown("#### Tune the ear")
+    st.caption("Re-ranks the analyzed pool instantly — no previews are downloaded again.")
+    preset = st.selectbox("Listening preset", list(similarity.WEIGHT_PRESETS), key="hl_weight_preset")
+    diversity = st.slider(
+        "Diversity", 0.0, 0.8, 0.0, 0.05, key="hl_diversity",
+        help="Maximal marginal relevance: higher values avoid near-duplicate matches.",
+    )
+    max_per_artist = st.slider("Max songs per artist", 1, 10, 10, key="hl_max_artist")
+    with st.expander("Custom weights"):
+        use_custom = st.checkbox("Use custom weights", key="hl_custom")
+        custom_weights = {
+            name: st.slider(name.title(), 0, 50, int(similarity.WEIGHTS[name] * 100), key=f"hl_w_{name}")
+            for name in similarity.COMPONENT_NAMES
+        }
+    try:
+        active_weights = similarity.normalize_weights(
+            custom_weights if use_custom else similarity.WEIGHT_PRESETS[preset]
+        )
+    except ValueError:
+        active_weights = dict(similarity.WEIGHTS)
+        st.caption("Custom weights were all zero, so Balanced is active.")
     st.divider()
     with st.expander("How it works"):
         st.markdown(
@@ -329,7 +435,10 @@ st.markdown(
 # ---------------------------------------------------------------------------
 # Search (results cached in session state so widget reruns don't re-run it)
 # ---------------------------------------------------------------------------
-if go:
+_autorun = _params.get("run") == "1" and not st.session_state.get("hl_autorun_done")
+if _autorun:
+    st.session_state["hl_autorun_done"] = True
+if go or _autorun:
     title = title.strip()
     artist = artist.strip()
     if not title:
@@ -342,11 +451,11 @@ if go:
         st.session_state["hl_result"] = None
         with st.spinner("Listening to previews… (first run analyzes each candidate)"):
             try:
-                st.session_state["hl_result"] = find_similar(
-                    title, artist or None, queries, limit, pool_cap=40
+                st.session_state["hl_result"] = find_pool(
+                    title, artist or None, queries, pool_cap=40
                 )
                 st.session_state["hl_error"] = None
-                st.session_state["hl_search_key"] = (title, artist, extra, limit)
+                st.session_state["hl_search_key"] = (title, artist, extra)
             except SystemExit as e:
                 st.session_state["hl_error"] = str(e) or "That search failed."
             except Exception:
@@ -362,7 +471,12 @@ if error:
     st.error(error)
 
 if result:
-    seed, seed_feat, ranked = result
+    seed, seed_feat, analyzed_pool = result
+    analyzed_pool = dedupe_ranked(analyzed_pool, seed)
+    ranked_base = similarity.rank(
+        seed_feat, analyzed_pool, weights=active_weights, diversity=diversity,
+        limit=limit, max_per_artist=max_per_artist,
+    )
 
     # --- Seed card ---------------------------------------------------------
     with st.container(border=True):
@@ -405,112 +519,194 @@ if result:
             else:
                 st.caption("No preview available for the seed track.")
 
-    # --- Results -----------------------------------------------------------
-    ranked = dedupe_ranked(ranked, seed)
-    st.markdown("### Closest matches")
-    ctrl_col, min_col = st.columns([1.6, 1])
-    with ctrl_col:
-        sort_mode = st.selectbox("Sort results", SORT_MODES, key="hl_sort")
-    with min_col:
-        min_match = st.slider(
-            "Minimum match", 0, 95, 0, key="hl_min_match", format="%d%%"
-        )
-    if min_match:
-        ranked = [r for r in ranked if _finite(r[2], 0.0) >= min_match]
-    ranked = sorted(ranked, key=_sort_key(seed_feat, sort_mode))
-    if ranked:
-        scores = [_finite(r[2], 0.0) for r in ranked]
-        st.caption(
-            f"{len(ranked)} songs ranked by audio similarity to {seed.label()} · "
-            f"best {max(scores):.0f}% · average {sum(scores) / len(scores):.0f}% — "
-            "open “Why this match” on any card to see the component breakdown."
-        )
-    else:
-        st.caption(
-            f"Ranked by audio similarity to {seed.label()} — "
-            "open “Why this match” on any card to see the component breakdown."
-        )
-    if st.session_state.get("hl_search_key") not in (
-        None,
-        (title.strip(), artist.strip(), extra, limit),
-    ):
-        st.caption("ℹ️ Search settings changed — press **Find similar** to refresh these results.")
-
-    if not ranked:
+    matches_tab, profile_tab, playlist_tab = st.tabs(
+        ["Closest matches", "Sound profile", "Playlist & export"]
+    )
+    with matches_tab:
+        # --- Results -----------------------------------------------------------
+        ranked = list(ranked_base)
+        st.markdown("### Closest matches")
+        ctrl_col, min_col = st.columns([1.6, 1])
+        with ctrl_col:
+            sort_mode = st.selectbox("Sort results", SORT_MODES, key="hl_sort")
+        with min_col:
+            min_match = st.slider(
+                "Minimum match", 0, 95, 0, key="hl_min_match", format="%d%%"
+            )
         if min_match:
-            st.info(
-                f"No matches at {min_match}% or above — lower the minimum match "
-                "or widen the extra searches."
+            ranked = [r for r in ranked if _finite(r[2], 0.0) >= min_match]
+        ranked = sorted(ranked, key=_sort_key(seed_feat, sort_mode))
+        if ranked:
+            scores = [_finite(r[2], 0.0) for r in ranked]
+            st.caption(
+                f"{len(ranked)} songs ranked by audio similarity to {seed.label()} · "
+                f"best {max(scores):.0f}% · average {sum(scores) / len(scores):.0f}% — "
+                "open “Why this match” on any card to see the component breakdown."
             )
         else:
-            st.info("No candidates were found for that search — try widening the extra searches.")
+            st.caption(
+                f"Ranked by audio similarity to {seed.label()} — "
+                "open “Why this match” on any card to see the component breakdown."
+            )
+        if st.session_state.get("hl_search_key") not in (
+            None,
+            (title.strip(), artist.strip(), extra),
+        ):
+            st.caption("ℹ️ Search settings changed — press **Find similar** to refresh these results.")
 
-    for rank, (track, feat, score, comps) in enumerate(ranked, start=1):
-        score = _finite(score, 0.0)
-        try:
-            reasons = similarity.explain(seed_feat, feat, comps)
-        except Exception:
-            reasons = ["closest overall match in the pool"]
-        with st.container(border=True):
-            art_col, main_col = st.columns([1, 6])
-            with art_col:
-                show_artwork(track)
-            with main_col:
-                st.markdown(
-                    f'<span class="hl-badge">{score:.0f}% match</span>'
-                    f'<span class="hl-rank">#{rank}</span>'
-                    f'<span class="hl-track-title">{html.escape(track.title or "Unknown title")}</span>'
-                    f' <span class="hl-track-artist">— {html.escape(track.artist or "Unknown artist")}</span>',
-                    unsafe_allow_html=True,
+        if not ranked:
+            if min_match:
+                st.info(
+                    f"No matches at {min_match}% or above — lower the minimum match "
+                    "or widen the extra searches."
                 )
-                st.progress(_clamp01(score / 100.0))
-                meta_bits = [
-                    _fmt_bpm(feat),
-                    html.escape(str(feat.get("key") or "—")),
-                    f"energy {_fmt_energy(feat)}",
-                ]
-                if track.album:
-                    meta_bits.append(html.escape(track.album))
-                st.markdown(
-                    f'<div class="hl-meta">{" · ".join(meta_bits)}</div>',
-                    unsafe_allow_html=True,
-                )
-                chips = ""
-                if rank == 1 and sort_mode == "Best match":
-                    chips += '<span class="hl-chip-best">★ Best match</span>'
-                chips += "".join(
-                    f'<span class="hl-chip">{html.escape(r)}</span>' for r in reasons
-                )
-                st.markdown(
-                    f'<div class="hl-chips">{chips}</div>', unsafe_allow_html=True
-                )
-                with st.expander("Why this match"):
-                    st.caption(
-                        "How alike the two songs are on each measured component "
-                        "(share of the overall score in parentheses)."
+            else:
+                st.info("No candidates were found for that search — try widening the extra searches.")
+
+        for rank, (track, feat, score, comps) in enumerate(ranked, start=1):
+            score = _finite(score, 0.0)
+            try:
+                reasons = similarity.explain(seed_feat, feat, comps)
+            except Exception:
+                reasons = ["closest overall match in the pool"]
+            with st.container(border=True):
+                art_col, main_col = st.columns([1, 6])
+                with art_col:
+                    show_artwork(track)
+                with main_col:
+                    st.markdown(
+                        f'<span class="hl-badge">{score:.0f}% match</span>'
+                        f'<span class="hl-rank">#{rank}</span>'
+                        f'<span class="hl-track-title">{html.escape(track.title or "Unknown title")}</span>'
+                        f' <span class="hl-track-artist">— {html.escape(track.artist or "Unknown artist")}</span>',
+                        unsafe_allow_html=True,
                     )
-                    for comp_key, comp_label, comp_weight in COMPONENTS:
-                        dist = _finite(comps.get(comp_key))
-                        if dist is None:
-                            continue
-                        closeness = _clamp01(1.0 - dist)
-                        st.progress(
-                            closeness,
-                            text=f"{comp_label} — {closeness:.0%} alike ({comp_weight}% of score)",
+                    st.progress(_clamp01(score / 100.0))
+                    meta_bits = [
+                        _fmt_bpm(feat),
+                        html.escape(str(feat.get("key") or "—")),
+                        f"energy {_fmt_energy(feat)}",
+                        similarity.camelot_code(feat),
+                        similarity.harmonic_relation(seed_feat, feat),
+                    ]
+                    if track.album:
+                        meta_bits.append(html.escape(track.album))
+                    st.markdown(
+                        f'<div class="hl-meta">{" · ".join(meta_bits)}</div>',
+                        unsafe_allow_html=True,
+                    )
+                    chips = ""
+                    if rank == 1 and sort_mode == "Best match":
+                        chips += '<span class="hl-chip-best">★ Best match</span>'
+                    chips += "".join(
+                        f'<span class="hl-chip">{html.escape(r)}</span>' for r in reasons
+                    )
+                    st.markdown(
+                        f'<div class="hl-chips">{chips}</div>', unsafe_allow_html=True
+                    )
+                    with st.expander("Why this match"):
+                        st.caption(
+                            "How alike the two songs are on each measured component "
+                            "(share of the overall score in parentheses)."
                         )
-                play_col, link_col = st.columns([4, 1.4])
-                with play_col:
-                    if track.preview_url:
-                        st.audio(track.preview_url)
-                    else:
-                        st.caption("No preview available.")
-                with link_col:
-                    if track.store_url:
-                        st.link_button(
-                            "Open in Apple Music",
-                            track.store_url,
-                            use_container_width=True,
+                        breakdown = similarity.score_breakdown(comps, active_weights)
+                        for comp_key, comp_label, _ in COMPONENTS:
+                            part = breakdown[comp_key]
+                            st.progress(
+                                part["closeness"],
+                                text=(f"{comp_label} — {part['closeness']:.0%} alike · "
+                                      f"{part['weight']:.0%} weight · "
+                                      f"{part['share_of_distance']:.0%} of the distance"),
+                            )
+                    play_col, link_col = st.columns([4, 1.4])
+                    with play_col:
+                        if track.preview_url:
+                            st.audio(track.preview_url)
+                        else:
+                            st.caption("No preview available.")
+                    with link_col:
+                        if track.store_url:
+                            st.link_button(
+                                "Open in Apple Music",
+                                track.store_url,
+                                use_container_width=True,
+                            )
+
+    with profile_tab:
+        pool_profile = profile.summarize_pool(seed_feat, [f for _, f in analyzed_pool])
+        if not pool_profile["count"]:
+            st.info("No analyzed candidates to profile yet.")
+        else:
+            st.markdown('<div class="hl-section">Where the seed sits</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="hl-muted">{pool_profile["count"]} previews analyzed · '
+                f'{pool_profile["same_key"]} in the seed key · seed energy is at the '
+                f'{pool_profile["energy"]["seed_percentile"]:.0f}th percentile of this pool.</div>',
+                unsafe_allow_html=True,
+            )
+            with st.container(border=True):
+                st.markdown(_scatter_svg(seed_feat, ranked_base), unsafe_allow_html=True)
+                st.caption("Shown matches only. Larger, brighter points score closer; the violet ring is the seed.")
+            left, right = st.columns(2)
+            with left:
+                with st.container(border=True):
+                    st.markdown('<div class="hl-section">Average closeness</div>', unsafe_allow_html=True)
+                    st.markdown(_bars(profile.component_averages(ranked_base)), unsafe_allow_html=True)
+            with right:
+                with st.container(border=True):
+                    st.markdown('<div class="hl-section">Pool in numbers</div>', unsafe_allow_html=True)
+                    rows = []
+                    for label, field, unit in (
+                        ("Tempo", "tempo", " BPM"), ("Energy", "energy", ""),
+                        ("Brightness", "brightness", " Hz"),
+                    ):
+                        d = pool_profile[field]
+                        rows.append(
+                            f'<div class="hl-seq"><span></span><span><strong>{label}</strong><br>'
+                            f'<span class="hl-muted">pool {d["min"]:.3g}–{d["max"]:.3g}{unit} · median {d["median"]:.3g}</span></span>'
+                            f'<strong>{d["seed_percentile"]:.0f}th %ile</strong></div>'
                         )
+                    st.markdown("".join(rows), unsafe_allow_html=True)
+                    st.caption("Most common keys: " + " · ".join(
+                        f"{k} ({v})" for k, v in pool_profile["keys"][:5]
+                    ))
+
+    with playlist_tab:
+        sequenced = similarity.sequence_tracks(seed_feat, ranked_base, active_weights)
+        st.markdown('<div class="hl-section">Smooth-transition sequence</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="hl-muted">Greedy nearest-neighbour order from the seed, using the active '
+            'weights — built to avoid jarring jumps, not simply to repeat the ranking.</div>',
+            unsafe_allow_html=True,
+        )
+        with st.container(border=True):
+            rows = []
+            for i, (track, feat, score, _) in enumerate(sequenced, 1):
+                rows.append(
+                    f'<div class="hl-seq"><div class="hl-seq-num">{i}</div>'
+                    f'<div><strong>{html.escape(track.title)}</strong> '
+                    f'<span class="hl-muted">— {html.escape(track.artist)}</span><br>'
+                    f'<span class="hl-muted">{_fmt_bpm(feat)} · {html.escape(str(feat.get("key")))} · '
+                    f'{similarity.camelot_code(feat)}</span></div>'
+                    f'<strong>{_finite(score, 0.0):.0f}%</strong></div>'
+                )
+            st.markdown("".join(rows) or '<div class="hl-muted">No matches to sequence.</div>', unsafe_allow_html=True)
+        if sequenced:
+            st.caption("Exports keep the measurements. M3U contains public 30-second previews, not full tracks.")
+            cols = st.columns(4)
+            for col, fmt, ext, mime in zip(
+                cols,
+                ("csv", "json", "markdown", "m3u"),
+                ("csv", "json", "md", "m3u"),
+                ("text/csv", "application/json", "text/markdown", "audio/x-mpegurl"),
+            ):
+                with col:
+                    st.download_button(
+                        fmt.upper(), export.export_results(sequenced, fmt, active_weights),
+                        file_name=f"hearlike-matches.{ext}", mime=mime,
+                        use_container_width=True,
+                    )
+
 elif not error:
     # --- Empty state -------------------------------------------------------
     with st.container(border=True):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import cache, itunes, similarity
+from . import cache, export, itunes, similarity
 from .features import extract_features
 
 
@@ -28,9 +28,10 @@ def analyze(track: itunes.Track) -> dict | None:
     return feat
 
 
-def find_similar(
-    title: str, artist: str | None, extra_queries: list[str], limit: int, pool_cap: int
+def find_pool(
+    title: str, artist: str | None, extra_queries: list[str], pool_cap: int
 ) -> tuple[itunes.Track, dict, list]:
+    """Fetch and analyze once; callers can re-rank this pool instantly."""
     seed = itunes.search_seed(title, artist)
     if seed is None:
         raise SystemExit(f"could not find '{title}' on iTunes")
@@ -50,8 +51,33 @@ def find_similar(
         if feat is not None:
             analyzed.append((track, feat))
     print(f"analyzed: {len(analyzed)} songs")
-    ranked = similarity.rank(seed_feat, analyzed)
-    return seed, seed_feat, ranked[:limit]
+    return seed, seed_feat, analyzed
+
+
+def find_similar(
+    title: str, artist: str | None, extra_queries: list[str], limit: int, pool_cap: int,
+    weights: dict | None = None, diversity: float = 0.0,
+    max_per_artist: int | None = None,
+) -> tuple[itunes.Track, dict, list]:
+    seed, seed_feat, analyzed = find_pool(title, artist, extra_queries, pool_cap)
+    ranked = similarity.rank(
+        seed_feat, analyzed, weights=weights, diversity=diversity,
+        limit=limit, max_per_artist=max_per_artist,
+    )
+    return seed, seed_feat, ranked
+
+
+def parse_weights(text: str | None) -> dict | None:
+    """Parse ``tempo=2,key=1,timbre=1``; similarity validates the result."""
+    if not text:
+        return None
+    weights = {}
+    for part in text.split(","):
+        if "=" not in part:
+            raise ValueError("weights must look like tempo=2,key=1,timbre=1")
+        name, value = part.split("=", 1)
+        weights[name.strip()] = float(value)
+    return similarity.normalize_weights(weights)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,11 +93,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--limit", type=int, default=10, help="matches to show")
     parser.add_argument("--pool-cap", type=int, default=40, help="candidate pool size")
+    parser.add_argument("--preset", choices=sorted(similarity.WEIGHT_PRESETS), default="Balanced")
+    parser.add_argument("--weights", help="custom mix, e.g. tempo=2,key=1,timbre=1 (overrides preset)")
+    parser.add_argument("--diversity", type=float, default=0.0, help="MMR diversity, 0 to 0.8")
+    parser.add_argument("--max-per-artist", type=int, default=None)
+    parser.add_argument("--sequence", action="store_true", help="order matches for smooth transitions")
+    parser.add_argument("--export", choices=export.FORMATS, help="print an export instead of the report")
     args = parser.parse_args(argv)
+    try:
+        weights = parse_weights(args.weights) or similarity.WEIGHT_PRESETS[args.preset]
+    except ValueError as e:
+        parser.error(str(e))
 
     _, seed_feat, ranked = find_similar(
-        args.title, args.artist, args.query, args.limit, args.pool_cap
+        args.title, args.artist, args.query, args.limit, args.pool_cap,
+        weights=weights, diversity=args.diversity,
+        max_per_artist=args.max_per_artist,
     )
+    if args.sequence:
+        ranked = similarity.sequence_tracks(seed_feat, ranked, weights)
+    if args.export:
+        print(export.export_results(ranked, args.export, weights), end="")
+        return 0
     print()
     for i, (track, feat, score, comps) in enumerate(ranked, 1):
         reasons = "; ".join(similarity.explain(seed_feat, feat, comps))
